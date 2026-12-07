@@ -4,7 +4,7 @@ Events are not a state machine: each one records that something happened. The pp
 ones follow the copy sent to the administration and only matter when they fail.
 """
 
-from datetime import datetime
+from datetime import date, datetime
 
 PAID = "fr:212"
 CANCELLED = "fr:220"
@@ -126,16 +126,31 @@ def emitted_at(invoice: dict) -> datetime | None:
     return _first(invoice, _EMITTED)
 
 
-def paid_at(invoice: dict) -> datetime | None:
-    """Return when the invoice was marked as paid (fr:212), if it was.
+def paid_at(invoice: dict) -> date | None:
+    """Return the day the invoice was paid (fr:212), if it was.
 
     Args:
         invoice: Invoice as returned by SuperPDP, with its events.
 
     Returns:
-        When the status was recorded, or None if the invoice is not paid.
+        The day of the payment reported, or else the day the status was recorded,
+        or None if the invoice is not paid.
     """
-    return _first(invoice, frozenset({PAID}))
+    events = [
+        event for event in invoice.get("events") or [] if event["status_code"] == PAID
+    ]
+    if not events:
+        return None
+    first = min(events, key=lambda event: event["created_at"])
+    reported = [
+        data["date"]
+        for detail in first.get("details") or []
+        for data in detail.get("reported_data") or []
+        if data.get("date")
+    ]
+    if reported:
+        return date.fromisoformat(max(reported))
+    return datetime.fromisoformat(first["created_at"]).date()
 
 
 def undelivered_since(invoice: dict) -> datetime | None:

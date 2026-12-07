@@ -1,3 +1,4 @@
+from datetime import date
 from typing import Any
 
 from rich.console import Console
@@ -13,6 +14,7 @@ from invoicez.superpdp.invoices import (
     get_invoice,
     list_sent_invoices,
     mark_paid,
+    received_in_full,
 )
 from invoicez.superpdp.recovery import look_for
 from invoicez.superpdp.statuses import (
@@ -42,13 +44,16 @@ def _check(number: str, content: dict[str, Any], remote: dict | None) -> dict:
     return remote
 
 
-def _report(console: Console, number: str, invoice_id: int) -> dict:
+def _report(
+    console: Console, number: str, invoice_id: int, details: list[dict] | None
+) -> dict:
     """Report an invoice as paid, checking it was if SuperPDP does not confirm it.
 
     Args:
         console: Where to print.
         number: Number of the invoice.
         invoice_id: SuperPDP id of the invoice, not paid yet.
+        details: What was received and when, if not the whole invoice today.
 
     Returns:
         The event created.
@@ -57,7 +62,7 @@ def _report(console: Console, number: str, invoice_id: int) -> dict:
         InvoicezError: If the invoice was not reported as paid, or may not have been.
     """
     try:
-        return mark_paid(invoice_id)
+        return mark_paid(invoice_id, details)
     except OutcomeUnknownError as error:
         unknown = error
     console.print(
@@ -83,30 +88,38 @@ def _report(console: Console, number: str, invoice_id: int) -> dict:
     raise InvoicezError(msg) from unknown
 
 
-def paid(*documents: str, yes: bool = False) -> None:
-    """Report invoices sent via SuperPDP as paid in full today (fr:212, Encaissée).
+def _today() -> date:
+    return date.today()
+
+
+def paid(*documents: str, on: date | None = None, yes: bool = False) -> None:
+    """Report invoices sent via SuperPDP as paid in full (fr:212, Encaissée).
 
     The seller reports this status: buyers' platforms do not. Every invoice is
     checked before any is reported; those already paid are skipped.
 
     Args:
         documents: YAML files of the invoices, or their numbers (e.g. 2026-10-003).
+        on: Day the payments were received (e.g. 2026-12-01), today if not given.
         yes: Report without asking for confirmation.
 
     Raises:
         InvoicezError: If an invoice is a credit note, was not sent through
-            SuperPDP, or is rejected or cancelled there, or if reporting one fails or
-            may have: those after it are not reported.
+            SuperPDP, or is rejected or cancelled there, if the day is in the future,
+            or if reporting one fails or may have: those after it are not reported.
     """
     if not documents:
         msg = "Give the invoices to report as paid"
+        raise InvoicezError(msg)
+    if on is not None and on > _today():
+        msg = f"{on} is in the future: report payments once received"
         raise InvoicezError(msg)
     paths = Paths()
     console = Console()
     remote = by_number(list_sent_invoices())
 
     # By number: a document can be given both by its file and by its number.
-    to_report: dict[str, dict[str, Any]] = {}
+    to_report: dict[str, tuple[int, list[dict] | None]] = {}
     table = Table("Number", "Company", "Total incl. VAT", title="To report as paid")
     for document in documents:
         content = safe_load(paths.resolve_document(document).read_text("utf8"))
@@ -123,13 +136,23 @@ def paid(*documents: str, yes: bool = False) -> None:
             str(content.get("company", "")),
             str(totals.get("total_with_vat", "")),
         )
-        to_report[number] = invoice
+        # SuperPDP takes the day only with the amounts, from the full invoice.
+        details = (
+            None
+            if on is None
+            else received_in_full(
+                get_invoice(invoice["id"]).get("en_invoice") or {}, on
+            )
+        )
+        to_report[number] = (invoice["id"], details)
 
     if not to_report:
         return
     console.print(table)
-    if not yes and not confirm(f"Report {len(to_report)} as paid today? [y]es, [n]o: "):
+    day = "today" if on is None else f"on {on}"
+    question = f"Report {len(to_report)} as paid {day}? [y]es, [n]o: "
+    if not yes and not confirm(question):
         return
-    for number, invoice in to_report.items():
-        event = _report(console, number, invoice["id"])
+    for number, (invoice_id, details) in to_report.items():
+        event = _report(console, number, invoice_id, details)
         console.print(f"{number}: {describe(event)}", highlight=False)

@@ -1,5 +1,7 @@
 import re
 from collections.abc import Iterable
+from datetime import date
+from decimal import Decimal
 from typing import Any
 
 import niquests
@@ -273,23 +275,62 @@ def get_original_invoice(invoice_id: int) -> bytes:
     return response.content or b""
 
 
-def mark_paid(invoice_id: int) -> dict:
-    """Report a sent invoice as paid in full (fr:212, Encaissée), as of now.
+def received_in_full(en_invoice: dict, on: date) -> list[dict]:
+    """Return the details of a payment of a whole invoice received on a given day.
+
+    SuperPDP takes the day of the payment only with its amounts: as it reports them
+    without details, the total including VAT of each VAT rate (type MEN).
+
+    Args:
+        en_invoice: The invoice as SuperPDP read it, with its VAT breakdown.
+        on: Day the payment was received.
+
+    Returns:
+        The details of a payment received (fr:212) event.
+
+    Raises:
+        InvoicezError: If the invoice has no VAT breakdown.
+    """
+    breakdown = en_invoice.get("vat_break_down") or []
+    if not breakdown:
+        msg = f"SuperPDP has no VAT breakdown for {en_invoice.get('number')}"
+        raise InvoicezError(msg)
+    return [
+        {
+            "reported_data": [
+                {
+                    "type_code": "MEN",
+                    "amount": str(
+                        Decimal(category["vat_category_taxable_amount"])
+                        + Decimal(category["vat_category_tax_amount"])
+                    ),
+                    "currency_code": en_invoice.get("currency_code") or "EUR",
+                    "value_percent": category["vat_category_rate"],
+                    "date": on.isoformat(),
+                }
+                for category in breakdown
+            ]
+        }
+    ]
+
+
+def mark_paid(invoice_id: int, details: list[dict] | None = None) -> dict:
+    """Report a sent invoice as paid in full (fr:212, Encaissée).
 
     The seller reports this status: the buyer's platform does not. Without
-    details, SuperPDP reports the total of the invoice as received.
+    details, SuperPDP reports the total of the invoice as received, as of now.
 
     Args:
         invoice_id: SuperPDP id of the invoice.
+        details: What was received and when, from received_in_full.
 
     Returns:
         The event created, queued by SuperPDP to be sent on.
     """
-    return _create(
-        "/invoice_events",
-        "Marking the invoice as paid",
-        json={"invoice_id": invoice_id, "status_code": PAID},
-    )
+    payload: dict[str, Any] = {"invoice_id": invoice_id, "status_code": PAID}
+    if details:
+        payload["details"] = details
+    return _create("/invoice_events", "Marking the invoice as paid", json=payload)
 
 
 def send_invoice(pdf_bytes: bytes, *, external_id: str | None = None) -> dict:

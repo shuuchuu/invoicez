@@ -197,7 +197,7 @@ def document_entry(
         expenses=signed(expenses),
         vat=signed(vat),
         sent=sent.date() if sent else None,
-        paid=paid.date() if paid else None,
+        paid=paid,
         credit_note=credit_note,
         cancels=str(content["cancels"]) if "cancels" in content else None,
         source="documents",

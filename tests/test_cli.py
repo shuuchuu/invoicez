@@ -1,5 +1,5 @@
 import re
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from shutil import copytree, which
 from subprocess import run
@@ -973,9 +973,11 @@ def paying(monkeypatch: Any) -> dict[str, Any]:
 
     Returns:
         The state of the fake: "sent" lists the invoices SuperPDP has, "answer"
-        is the reply to the confirmation, and "paid" lists the SuperPDP ids of
-        the invoices reported as paid. Reporting raises "error" if set, after which
-        "events" are those of the invoice, or the error reading them raises.
+        is the reply to the confirmation, "paid" lists the SuperPDP ids of the
+        invoices reported as paid and "details" the details reported with them.
+        Reporting raises "error" if set, after which "events" are those of the
+        invoice, or the error reading them raises. Invoices read in full have the
+        VAT breakdown "en_invoice".
     """
     from invoicez.cli import paid
 
@@ -985,10 +987,22 @@ def paying(monkeypatch: Any) -> dict[str, Any]:
         "paid": [],
         "error": None,
         "events": [],
+        "details": [],
+        "en_invoice": {
+            "currency_code": "EUR",
+            "vat_break_down": [
+                {
+                    "vat_category_taxable_amount": "4117.00",
+                    "vat_category_tax_amount": "823.40",
+                    "vat_category_rate": "20.00",
+                }
+            ],
+        },
     }
 
-    def mark_paid(invoice_id: int) -> dict[str, Any]:
+    def mark_paid(invoice_id: int, details: Any = None) -> dict[str, Any]:
         state["paid"].append(invoice_id)
+        state["details"].append(details)
         if state["error"] is not None:
             raise state["error"]
         return _event("fr:212", "Encaissée")
@@ -996,13 +1010,14 @@ def paying(monkeypatch: Any) -> dict[str, Any]:
     def get_invoice(id_: int) -> dict[str, Any]:
         if isinstance(state["events"], Exception):
             raise state["events"]
-        return {"id": id_, "events": state["events"]}
+        return {"id": id_, "events": state["events"], "en_invoice": state["en_invoice"]}
 
     monkeypatch.setattr(recovery, "RECOVERY_WAIT_SECONDS", 0)
     monkeypatch.setattr(recovery, "RECOVERY_POLL_SECONDS", 0)
     monkeypatch.setattr(paid, "get_invoice", get_invoice)
     monkeypatch.setattr(paid, "list_sent_invoices", lambda: state["sent"])
     monkeypatch.setattr(paid, "mark_paid", mark_paid)
+    monkeypatch.setattr(paid, "_today", lambda: date(2026, 12, 7))
     monkeypatch.setattr("builtins.input", lambda _: state["answer"])
     return state
 
@@ -1027,6 +1042,69 @@ def test_paid_reports_invoices_once_confirmed(
     output = capsys.readouterr().out
     assert "2020-10-002 is already paid, skipped" in output
     assert "2020-10-001: Encaissée (fr:212)" in output
+
+
+def test_paid_reports_the_day_of_the_payment(
+    working_dir: Path, paying: dict[str, Any], monkeypatch: Any
+) -> None:
+    from invoicez.cli.paid import paid
+
+    paying["sent"] = [_sent_with_id(7, "2020-10-001", "fr:203")]
+    questions: list[str] = []
+    monkeypatch.setattr("builtins.input", lambda q: questions.append(q) or "y")
+    paid("2020-10-001", on=date(2026, 12, 1))
+
+    assert paying["paid"] == [7]
+    assert paying["details"] == [
+        [
+            {
+                "reported_data": [
+                    {
+                        "type_code": "MEN",
+                        "amount": "4940.40",
+                        "currency_code": "EUR",
+                        "value_percent": "20.00",
+                        "date": "2026-12-01",
+                    }
+                ]
+            }
+        ]
+    ]
+    assert questions == ["Report 1 as paid on 2026-12-01? [y]es, [n]o: "]
+
+
+def test_paid_without_a_day_reports_no_details(
+    working_dir: Path, paying: dict[str, Any]
+) -> None:
+    from invoicez.cli.paid import paid
+
+    paying["sent"] = [_sent_with_id(7, "2020-10-001", "fr:203")]
+    paid("2020-10-001")
+
+    assert paying["details"] == [None]
+
+
+def test_paid_refuses_future_days(working_dir: Path, paying: dict[str, Any]) -> None:
+    from invoicez.cli.paid import paid
+
+    paying["sent"] = [_sent_with_id(7, "2020-10-001", "fr:203")]
+    with raises(InvoicezError, match="2026-12-08 is in the future"):
+        paid("2020-10-001", on=date(2026, 12, 8))
+
+    assert paying["paid"] == []
+
+
+def test_paid_needs_the_vat_breakdown_for_a_day(
+    working_dir: Path, paying: dict[str, Any]
+) -> None:
+    from invoicez.cli.paid import paid
+
+    paying["sent"] = [_sent_with_id(7, "2020-10-001", "fr:203")]
+    paying["en_invoice"] = {"number": "2020-10-001"}
+    with raises(InvoicezError, match="no VAT breakdown for 2020-10-001"):
+        paid("2020-10-001", on=date(2026, 12, 1))
+
+    assert paying["paid"] == []
 
 
 def test_paid_not_confirmed_reports_nothing(

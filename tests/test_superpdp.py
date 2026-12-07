@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +14,7 @@ from invoicez.superpdp.config import SuperPDPCredentials
 from invoicez.superpdp.statuses import (
     describe,
     latest_event,
+    paid_at,
     problems,
     undelivered_since,
     was_transmitted,
@@ -84,6 +85,60 @@ def test_mark_paid_creates_a_payment_received_event(api: _Api) -> None:
     assert invoices.mark_paid(42) == created
     # Without details, SuperPDP reports the invoice total as received.
     assert api.calls[0]["json"] == {"invoice_id": 42, "status_code": "fr:212"}
+
+
+def test_mark_paid_reports_the_details_given(api: _Api) -> None:
+    api.replies.append(_response(200, {"id": 3}))
+    details = invoices.received_in_full(
+        {
+            "currency_code": "EUR",
+            "vat_break_down": [
+                {
+                    "vat_category_taxable_amount": "4117.00",
+                    "vat_category_tax_amount": "823.40",
+                    "vat_category_rate": "20.00",
+                },
+                {
+                    "vat_category_taxable_amount": "100.00",
+                    "vat_category_tax_amount": "5.50",
+                    "vat_category_rate": "5.50",
+                },
+            ],
+        },
+        date(2026, 12, 1),
+    )
+    invoices.mark_paid(42, details)
+
+    # As SuperPDP reports a payment without details, with the day.
+    assert api.calls[0]["json"] == {
+        "invoice_id": 42,
+        "status_code": "fr:212",
+        "details": [
+            {
+                "reported_data": [
+                    {
+                        "type_code": "MEN",
+                        "amount": "4940.40",
+                        "currency_code": "EUR",
+                        "value_percent": "20.00",
+                        "date": "2026-12-01",
+                    },
+                    {
+                        "type_code": "MEN",
+                        "amount": "105.50",
+                        "currency_code": "EUR",
+                        "value_percent": "5.50",
+                        "date": "2026-12-01",
+                    },
+                ]
+            }
+        ],
+    }
+
+
+def test_received_in_full_needs_the_vat_breakdown() -> None:
+    with raises(InvoicezError, match="no VAT breakdown for 2026-11-001"):
+        invoices.received_in_full({"number": "2026-11-001"}, date(2026, 12, 1))
 
 
 def test_send_invoice_raises_with_api_message(api: _Api) -> None:
@@ -359,6 +414,20 @@ def test_describe_lists_reasons_and_notes() -> None:
         ],
     )
     assert describe(event) == "FR:213 (fr:213): reason DOUBLON; already received"
+
+
+def test_paid_at_prefers_the_day_reported() -> None:
+    received = {"reported_data": [{"type_code": "MEN", "date": "2026-10-01"}]}
+    assert paid_at({"events": [_event("fr:203", "10:00")]}) is None
+    assert paid_at({"events": [_event("fr:212", "10:00")]}) == date(2026, 10, 14)
+    assert paid_at({"events": [_event("fr:212", "10:00", details=[received])]}) == date(
+        2026, 10, 1
+    )
+    # Without a day, as SuperPDP fills in the amounts.
+    amounts = {"reported_data": [{"type_code": "MEN", "amount": "3840.000000"}]}
+    assert paid_at({"events": [_event("fr:212", "10:00", details=[amounts])]}) == date(
+        2026, 10, 14
+    )
 
 
 def test_undelivered_since() -> None:
